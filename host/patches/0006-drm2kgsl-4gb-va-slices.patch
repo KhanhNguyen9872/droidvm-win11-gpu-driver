@@ -1,0 +1,30 @@
+diff --git a/src/drm/drm2kgsl/drm2kgsl_renderer.c b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+index 7ad7b7f..e8c4b12 100644
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -3268,15 +3268,23 @@ drm2kgsl_renderer_init(int fd)
+     * per-context VA budget rather than handing turnip a slice too small to
+     * allocate into. */
+    {
++      unsigned min_gb = kgsl_env_uint("NCTX_VA_SLICE_GB", 4);
++      if (min_gb < 2)
++         min_gb = 2;
++      uint64_t min_slice = (uint64_t)min_gb << 30;
+       unsigned want = KGSL_VA_MAX_SLICES;
+       uint64_t slice = g_va_size / want;
+-      if (slice < KGSL_VA_SLICE_MIN) {
++      if (slice < min_slice) {
++         slice = min_slice;
++         want = (unsigned)(g_va_size / slice);
++      }
++      if (want == 0 && min_slice > KGSL_VA_SLICE_MIN) {
+          slice = KGSL_VA_SLICE_MIN;
+          want = (unsigned)(g_va_size / slice);
+       }
+       if (want == 0) {
+          drm_log("VA range 0x%" PRIx64 " too small for even one %lluGB slice",
+-                 g_va_size, (unsigned long long)(KGSL_VA_SLICE_MIN >> 30));
++                 g_va_size, (unsigned long long)(slice >> 30));
+          return -ENOTSUP;
+       }
+       g_va_slice_size = slice;
