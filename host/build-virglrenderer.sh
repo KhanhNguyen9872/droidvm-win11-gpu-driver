@@ -20,7 +20,7 @@ INC="-I$VR/prebuilt-intermediates -I$VR/prebuilt-intermediates/venus -I$VR/src -
  -I$VR/src/gallium/include -I$VR/src/mesa -I$VR/src/mesa/compat -I$VR/src/mesa/pipe \
  -I$VR/src/mesa/util -I$VR/src/venus -I$HERE/shim -I$DRM -I$DRM/include/drm \
  -I$EPOXY/../include -I$EPOXY/include"
-CFLAGS="-std=gnu17 -O2 -fPIC -fvisibility=hidden -DHAVE_CONFIG_H -include $VR/prebuilt-intermediates/config.h \
+CFLAGS="-std=gnu17 -O3 -flto=thin -march=armv8.2-a+fp16+dotprod+rcpc -fPIC -fvisibility=hidden -DHAVE_CONFIG_H -include $VR/prebuilt-intermediates/config.h \
  -DNDEBUG -D__USE_GNU -DHAVE_MEMFD_CREATE=1 -Wno-unused-parameter -Wno-error -w"
 # The checked-in prebuilt-intermediates/src/u_format_table.c is stale (misses
 # formats from u_format.csv) -> util_format_description() returns NULL. Regenerate.
@@ -34,7 +34,7 @@ for s in $SRCS; do
   while [ "$(jobs -r | wc -l)" -ge "$(nproc)" ]; do sleep 0.2; done
 done
 wait
-$CC -shared -o "$OUT/libvirglrenderer.so" -Wl,-soname,libvirglrenderer.so "${objs[@]}" \
+$CC -shared -flto=thin -fuse-ld=lld -o "$OUT/libvirglrenderer.so" -Wl,-soname,libvirglrenderer.so "${objs[@]}" \
   "$EPOXY/src/libepoxy.a" -llog -ldl -lm -Wl,--no-undefined
 llvm-strip --strip-unneeded "$OUT/libvirglrenderer.so"
 ls -la "$OUT/libvirglrenderer.so"

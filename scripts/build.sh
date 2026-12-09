@@ -92,8 +92,15 @@ endstep
 # ---------------------------------------------------------------- D3D12
 step "vkd3d-proton (UMD static libs)"
 VK=$SRC/vkd3d-proton; VKB=$VK/build.umd-$TAG
+if [ "$ARCH" = arm64 ] || [ "$ARCH" = arm64ec ]; then
+  VKD3D_ARCH_ARGS=("-Dc_args=['-march=armv8.2-a+fp16+dotprod+rcpc']" "-Dcpp_args=['-march=armv8.2-a+fp16+dotprod+rcpc']")
+else
+  VKD3D_ARCH_ARGS=()
+fi
 [ -f "$VKB/build.ninja" ] || meson setup "$VKB" "$VK" --cross-file "$CROSSFILE" \
-  --buildtype release -Denable_umd=true -Denable_tests=false -Denable_extras=false -Denable_trace=false
+  --buildtype release -Doptimization=3 -Db_ndebug=true \
+  "${VKD3D_ARCH_ARGS[@]}" \
+  -Denable_umd=true -Denable_tests=false -Denable_extras=false -Denable_trace=false
 ninja -C "$VKB" -j "$JOBS" \
   libs/vkd3d/libvkd3d-proton.a libs/vkd3d-shader/libvkd3d-shader.a \
   libs/vkd3d-common/libvkd3d_common.a subprojects/dxil-spirv/libdxil-spirv.a \
@@ -115,11 +122,12 @@ cp "$D11/include/virtio_wddm_uapi.h" "$D11"/include/winddk/*.h "$WDDM_INC/"
 if [ "$ARCH" = arm64 ]; then
   MESA_ARGS="['-I$WDDM_INC','-march=armv8.2-a+fp16+dotprod+rcpc']"
 elif [ "$ARCH" = arm64ec ]; then
-  MESA_ARGS="['-I$WDDM_INC','-fms-extensions']"
+  MESA_ARGS="['-I$WDDM_INC','-fms-extensions','-march=armv8.2-a+fp16+dotprod+rcpc']"
 else
   MESA_ARGS="['-I$WDDM_INC']"
 fi
 [ -f "$MB/build.ninja" ] || meson setup "$MB" "$M" --cross-file "$CROSSFILE" --buildtype release \
+  -Doptimization=3 -Db_ndebug=true \
   -Dvulkan-drivers=freedreno -Dfreedreno-kmds=virtio -Dgallium-drivers=freedreno,zink -Dplatforms=windows \
   -Dllvm=disabled -Dopengl=true -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dglx=disabled \
   -Dgallium-wgl-dll-name=glum_virtio \
