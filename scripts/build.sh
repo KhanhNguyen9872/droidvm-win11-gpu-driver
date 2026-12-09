@@ -114,6 +114,8 @@ WDDM_INC=$OUT/wddm-inc; mkdir -p "$WDDM_INC"
 cp "$D11/include/virtio_wddm_uapi.h" "$D11"/include/winddk/*.h "$WDDM_INC/"
 if [ "$ARCH" = arm64 ]; then
   MESA_ARGS="['-I$WDDM_INC','-march=armv8.2-a+fp16+dotprod+rcpc']"
+elif [ "$ARCH" = arm64ec ]; then
+  MESA_ARGS="['-I$WDDM_INC','-fms-extensions']"
 else
   MESA_ARGS="['-I$WDDM_INC']"
 fi

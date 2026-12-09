@@ -1,0 +1,84 @@
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -59,7 +59,7 @@
+  * On MSVC, weak symbols are not well supported, so we use the functionally
+  * equivalent /alternatename.
+  */
+-#if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
++#if !defined(_MSC_VER) && !defined(_M_ARM64EC) && !defined(__arm64ec__) && defined(VK_ENTRY_USE_WEAK)
+ #define VK_ENTRY_WEAK __attribute__ ((weak))
+ #else
+ #define VK_ENTRY_WEAK
+@@ -174,14 +174,14 @@
+ #ifdef ${e.guard}
+     % endif
+     % for p in prefixes:
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)
+ #ifdef _M_IX86
+       % for args_size in [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 60, 104]:
+     #pragma comment(linker, "/alternatename:_${p}_${e.name}@${args_size}=_vk_entrypoint_stub@0")
+       % endfor
+ #else
+     #pragma comment(linker, "/alternatename:${p}_${e.name}=vk_entrypoint_stub")
+-#if defined(_M_ARM64EC)
++#if defined(_M_ARM64EC) || defined(__arm64ec__)
+     #pragma comment(linker, "/alternatename:#${p}_${e.name}=#vk_entrypoint_stub")
+ #endif
+ #endif
+@@ -209,7 +209,7 @@
+     % endif
+     .${e.name} = ${p}_${e.name},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif
+@@ -226,7 +226,7 @@
+     % endif
+     .${e.name} = ${tmpl_prefix}_${e.name}${v},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif
+--- a/src/vulkan/util/vk_dispatch_table_gen.py
++++ b/src/vulkan/util/vk_dispatch_table_gen.py
+@@ -65,7 +65,7 @@
+ extern "C" {
+ #endif
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);
+ #endif
+ 
+@@ -567,7 +567,7 @@
+    }
+ }
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
+ {
+    UNREACHABLE("Entrypoint not implemented");
+@@ -609,7 +609,7 @@
+     if (overwrite) {
+         memset(dispatch_table, 0, sizeof(*dispatch_table));
+         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)
+             assert(entry[i] != NULL);
+             if (vk_function_is_stub(entry[i]))
+ #else
+@@ -623,7 +623,7 @@
+     } else {
+         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
+             unsigned disp_index = ${type}_compaction_table[i];
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(_M_ARM64EC) || defined(__arm64ec__)
+             assert(entry[i] != NULL);
+             if (disp[disp_index] == NULL && !vk_function_is_stub(entry[i]))
+ #else
