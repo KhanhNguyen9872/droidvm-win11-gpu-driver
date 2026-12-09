@@ -1,0 +1,18 @@
+diff --git a/thirdparty/triton/src/virtio/neptune/triton/tritonDDI.c b/thirdparty/triton/src/virtio/neptune/triton/tritonDDI.c
+index 92cab35..a7d4c19 100644
+--- a/thirdparty/triton/src/virtio/neptune/triton/tritonDDI.c
++++ b/thirdparty/triton/src/virtio/neptune/triton/tritonDDI.c
+@@ -1084,7 +1084,12 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetCaps(
+     switch (pArgs->Type) {
+     case D3D11DDICAPS_THREADING: {
+         D3D11DDI_THREADING_CAPS *pCaps = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
+-        pCaps->Caps = 0; /* no driver-concurrent creates, no commandlists */
++        /* Advertise DriverConcurrentCreates (free-threaded object creation):
++         * DXVK's ID3D11Device Create* methods are thread-safe, virtio-d3d11
++         * tracks runtime allocations in __thread TLS, and Triton guards KMT
++         * context/present state with kmCtxLock/presentLock. Required by
++         * engines such as Luminous (Final Fantasy XV). */
++        pCaps->Caps = D3D11DDICAPS_FREETHREADED;
+         break;
+     }
+     case D3D11DDICAPS_SHADER: {
