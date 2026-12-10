@@ -1,5 +1,5 @@
 diff --git a/gpu-wddm/src/adapter.rs b/gpu-wddm/src/adapter.rs
-index e6bc177..0d938b4 100644
+index aa2ebda..bb3cd09 100644
 --- a/gpu-wddm/src/adapter.rs
 +++ b/gpu-wddm/src/adapter.rs
 @@ -11,6 +11,7 @@ use core::{
@@ -10,7 +10,15 @@ index e6bc177..0d938b4 100644
              AtomicU32,
              AtomicU64,
              AtomicPtr,
-@@ -53,8 +54,13 @@ use tagged::*;
+@@ -46,15 +47,20 @@ use bitflags::*;
+ use pin_init::*;
+ use zerocopy::*;
+ use smallvec::*;
+-use spin::RwLock;
++use spin::{Mutex as SpinMutex, RwLock};
+ use hashbrown::*;
+ 
+ use tagged::*;
  use wdk::{
      dxgkrnl::*,
      wdm::{
@@ -24,7 +32,7 @@ index e6bc177..0d938b4 100644
          mm_map_locked_pages_specify_cache,
          mm_unmap_locked_pages,
      },
-@@ -908,6 +914,238 @@ struct AdapterState {
+@@ -908,6 +914,279 @@ struct AdapterState {
  }
  
  const VIRTIO_GPU_ADAPTER_TAG: u64 = u64::from_ne_bytes(*b"VGPUADAP");
@@ -96,7 +104,10 @@ index e6bc177..0d938b4 100644
 +static LAST_GPU_BUSY_PCT: AtomicU32 = AtomicU32::new(0);
 +static LAST_THERMAL_QPC: AtomicU64 = AtomicU64::new(0);
 +static THERMAL_VALID: AtomicBool = AtomicBool::new(false);
-+static THERMAL_WAKE_PTR: AtomicPtr<KeEvent> = AtomicPtr::new(null_mut());
++
++struct SendWakeEvent(Pin<Arc<KeEvent>>);
++unsafe impl Send for SendWakeEvent {}
++static THERMAL_WAKE: SpinMutex<Option<SendWakeEvent>> = SpinMutex::new(None);
 +
 +fn load_cached_thermal() -> HostThermalCaps {
 +    HostThermalCaps {
@@ -151,9 +162,9 @@ index e6bc177..0d938b4 100644
 +    let (now, freq) = ke_query_performance_counter();
 +    let prev = LAST_THERMAL_QPC.load(Ordering::Relaxed);
 +    if !THERMAL_VALID.load(Ordering::Acquire) || (freq > 0 && now.saturating_sub(prev) >= freq) {
-+        let wake = THERMAL_WAKE_PTR.load(Ordering::Acquire);
-+        if !wake.is_null() {
-+            unsafe { (*wake).set(); }
++        let wake = THERMAL_WAKE.lock().as_ref().map(|w| w.0.clone());
++        if let Some(ev) = wake {
++            ev.set();
 +        }
 +    }
 +}
@@ -173,28 +184,40 @@ index e6bc177..0d938b4 100644
 +    stop: AtomicBool,
 +}
 +unsafe impl Send for ThermalWorkerState {}
++unsafe impl Sync for ThermalWorkerState {}
++
++struct ThermalThreadArg {
++    state: Option<Arc<ThermalWorkerState>>,
++}
++unsafe impl Send for ThermalThreadArg {}
 +
 +struct ThermalWorker {
-+    state: Box<ThermalWorkerState>,
++    state: Arc<ThermalWorkerState>,
 +    thread: Option<KeThread>,
++    thread_arg: *mut ThermalThreadArg,
 +    cb_reg: PVOID,
 +    cb_obj: wdk::wdm::PCALLBACK_OBJECT,
 +}
++unsafe impl Send for ThermalWorker {}
 +
 +impl ThermalWorker {
 +    fn start(chan: GpuChannel, drm_size: u32) -> Option<Self> {
 +        let wake = Arc::pin_init(KeEvent::new(EventType::Synchronization, false)).ok()?;
-+        let mut state = Box::new(ThermalWorkerState {
++        let state = Arc::new(ThermalWorkerState {
 +            chan,
 +            drm_size,
-+            wake,
++            wake: wake.clone(),
 +            stop: AtomicBool::new(false),
 +        });
-+        let wake_raw = (&*state.wake as *const KeEvent) as *mut KeEvent;
-+        THERMAL_WAKE_PTR.store(wake_raw, Ordering::Release);
 +
-+        let state_ptr: *mut ThermalWorkerState = &mut *state;
-+        fn worker_main(ctx: &mut ThermalWorkerState) {
++        let thread_arg = Box::into_raw(Box::new(ThermalThreadArg {
++            state: Some(Arc::clone(&state)),
++        }));
++
++        fn worker_main(arg: &mut ThermalThreadArg) {
++            let Some(ctx) = arg.state.take() else {
++                return;
++            };
 +            // Wait 2s after StartDevice before initial warm-up poll so Task Manager sees live temp immediately.
 +            let _ = ctx.wake.wait(NtTime::relative_ms(2000));
 +            if !ctx.stop.load(Ordering::Acquire) {
@@ -208,7 +231,17 @@ index e6bc177..0d938b4 100644
 +                let _ = poll_host_thermal_now(&ctx.chan, ctx.drm_size);
 +            }
 +        }
-+        let thread = KeThread::spawn(worker_main, state_ptr).ok()?;
++
++        let thread = match KeThread::spawn(worker_main, thread_arg) {
++            Ok(t) => t,
++            Err(_) => {
++                unsafe { drop(Box::from_raw(thread_arg)); }
++                return None;
++            }
++        };
++
++        // Publish wake event only after worker thread spawn succeeds.
++        *THERMAL_WAKE.lock() = Some(SendWakeEvent(wake));
 +
 +        // Register \Callback\DroidVmThermal for kernel thermal zone consumers
 +        let mut cb_obj: wdk::wdm::PCALLBACK_OBJECT = null_mut();
@@ -231,12 +264,13 @@ index e6bc177..0d938b4 100644
 +        Some(Self {
 +            state,
 +            thread: Some(thread),
++            thread_arg,
 +            cb_reg,
 +            cb_obj,
 +        })
 +    }
 +
-+    fn stop(mut self) {
++    fn shutdown(&mut self) {
 +        if !self.cb_reg.is_null() {
 +            unsafe { wdk::wdm::ExUnregisterCallback(self.cb_reg); }
 +            self.cb_reg = null_mut();
@@ -245,12 +279,27 @@ index e6bc177..0d938b4 100644
 +            unsafe { wdk::wdm::ObfDereferenceObject(self.cb_obj as PVOID); }
 +            self.cb_obj = null_mut();
 +        }
-+        THERMAL_WAKE_PTR.store(null_mut(), Ordering::Release);
++        *THERMAL_WAKE.lock() = None;
 +        self.state.stop.store(true, Ordering::Release);
 +        self.state.wake.set();
 +        if let Some(t) = self.thread.take() {
-+            let _ = t.join(NtTime::relative_ms(2000));
++            // Wait up to 6s (exceeds get_capset's 5s timeout). Even if join ever times out,
++            // `Arc<ThermalWorkerState>` stays alive in the thread until it exits (zero UAF).
++            if t.join(NtTime::relative_ms(6000)).is_ok() && !self.thread_arg.is_null() {
++                unsafe { drop(Box::from_raw(self.thread_arg)); }
++                self.thread_arg = null_mut();
++            }
 +        }
++    }
++
++    fn stop(mut self) {
++        self.shutdown();
++    }
++}
++
++impl Drop for ThermalWorker {
++    fn drop(&mut self) {
++        self.shutdown();
 +    }
 +}
 +
@@ -263,7 +312,7 @@ index e6bc177..0d938b4 100644
  
  #[repr(C)]
  #[derive(Tagged)]
-@@ -918,6 +1156,7 @@ pub struct Adapter {
+@@ -918,6 +1197,7 @@ pub struct Adapter {
      device: NonNull<UnsafeCell<DEVICE_OBJECT>>,
      state: InitOption<AdapterState>,
      flip_timer: Option<FlipTimer>,
@@ -271,7 +320,7 @@ index e6bc177..0d938b4 100644
      /// Callback data needed to rebuild the transport after a TDR reset.
      start_info: Option<DXGK_START_INFO>,
      start_interface: Option<DXGKRNL_INTERFACE>,
-@@ -1049,6 +1288,7 @@ impl Adapter {
+@@ -1032,6 +1312,7 @@ impl Adapter {
              device: device,
              state <- InitOption::none(),
              flip_timer: None,
@@ -279,7 +328,7 @@ index e6bc177..0d938b4 100644
              start_info: None,
              start_interface: None,
          }? NtStatus)
-@@ -1352,6 +1592,11 @@ impl Adapter {
+@@ -1334,6 +1615,11 @@ impl Adapter {
  
          self.flip_timer = Some(flip_timer);
  
@@ -291,7 +340,7 @@ index e6bc177..0d938b4 100644
          if is_vga {
              state.system_display_info = Some(state.queue_handler.dxgk_interface().acquire_post_display_ownership()?);
          }
-@@ -1367,6 +1612,19 @@ impl Adapter {
+@@ -1349,6 +1635,19 @@ impl Adapter {
  
      pub fn query_info(&self, query_info: &DXGKARG_QUERYADAPTERINFO) -> Result<(), NtStatus> {
          trace!("{}: {:?}", function!(), query_info.Type);
@@ -311,7 +360,7 @@ index e6bc177..0d938b4 100644
          let state = check_state!(self)?;
  
          match query_info.Type {
-@@ -1385,13 +1643,19 @@ impl Adapter {
+@@ -1367,13 +1666,19 @@ impl Adapter {
                  Ok(())
              },
              DXGK_QUERYADAPTERINFOTYPE::DXGKQAITYPE_DRIVERCAPS => {
@@ -335,7 +384,7 @@ index e6bc177..0d938b4 100644
                  //driver_caps.WDDMVersion = DXGK_WDDMVERSION::DXGKDDI_WDDMv2_3;
                  //driver_caps.WDDMVersion = DXGK_WDDMVERSION::DXGKDDI_WDDMv1_3;
                  driver_caps.HighestAcceptableAddress.QuadPart = -1i64;
-@@ -1444,6 +1708,15 @@ impl Adapter {
+@@ -1426,6 +1731,15 @@ impl Adapter {
                  driver_caps.PointerCaps.set_Color(true);
                  driver_caps.PointerCaps.set_MaskedColor(true);
  
@@ -351,7 +400,7 @@ index e6bc177..0d938b4 100644
                  Ok(())
              },
              DXGK_QUERYADAPTERINFOTYPE::DXGKQAITYPE_QUERYSEGMENT3 => {
-@@ -1565,13 +1838,105 @@ impl Adapter {
+@@ -1547,13 +1861,105 @@ impl Adapter {
                  Ok(())
              },
  
@@ -422,7 +471,7 @@ index e6bc177..0d938b4 100644
 +                if query_info.OutputDataSize >= size_of::<DxgkAdapterPerfDataCaps>() as u32 && !query_info.pOutputData.is_null() {
 +                    unsafe { core::ptr::write_bytes(query_info.pOutputData as *mut u8, 0, query_info.OutputDataSize as usize); }
 +                    let out = DxgkAdapterPerfDataCaps {
-+                        max_memory_bandwidth: 68_000_000_000,
++                        max_memory_bandwidth: 0,
 +                        max_pcie_bandwidth: 0,
 +                        max_fan_rpm: 0,
 +                        temperature_max: 1050,
@@ -447,7 +496,7 @@ index e6bc177..0d938b4 100644
 +                        gpu_architecture: [0u16; 32],
 +                    };
 +                    write_utf16_fixed(&mut out.bios_version, "DroidVM-Turnip");
-+                    write_utf16_fixed(&mut out.gpu_architecture, "Adreno 750");
++                    write_utf16_fixed(&mut out.gpu_architecture, "VirtIO-GPU");
 +                    unsafe {
 +                        core::ptr::copy_nonoverlapping(
 +                            (&out as *const DxgkGpuVersion) as *const u8,
@@ -459,7 +508,7 @@ index e6bc177..0d938b4 100644
                  Ok(())
              },
              DXGK_QUERYADAPTERINFOTYPE::DXGKQAITYPE_GPUMMUCAPS => {
-@@ -1620,6 +1985,12 @@ impl Adapter {
+@@ -1602,6 +2008,12 @@ impl Adapter {
          let escape_tag = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, u64)?;
  
          match *escape_tag {
@@ -472,7 +521,7 @@ index e6bc177..0d938b4 100644
              ESCAPE_GUEST_ALLOC_CAPS_TAG => {
                  let caps = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, GuestAllocCaps)?;
                  caps.supported = state.negotiated_features.contains(Features::CREATE_GUEST_HANDLE) as u32;
-@@ -1975,6 +2346,9 @@ impl Adapter {
+@@ -1957,6 +2369,9 @@ impl Adapter {
      pub fn stop(&mut self) -> Result<(), NtStatus> {
          trace!("{}", function!());
  
@@ -482,7 +531,17 @@ index e6bc177..0d938b4 100644
          let result = if let Some(flip_timer) = self.flip_timer.take() {
              flip_timer.stop()
          } else {
-@@ -3278,6 +3652,42 @@ impl Adapter {
+@@ -1975,6 +2390,9 @@ impl Adapter {
+         crate::bringup::record("TdrResetStage", 1);
+         info!("{}: beginning adapter reset", function!());
+ 
++        if let Some(tw) = self.thermal_worker.take() {
++            tw.stop();
++        }
+         crate::bringup::record("TdrResetStage", 2);
+         let timer_result = if let Some(flip_timer) = self.flip_timer.take() {
+             flip_timer.stop()
+@@ -3256,6 +3674,42 @@ impl Adapter {
          Ok(())
      }
  
@@ -525,7 +584,7 @@ index e6bc177..0d938b4 100644
      pub fn enum_cofunc_modality(&self, enum_cofunc_modality: &DXGKARG_ENUMVIDPNCOFUNCMODALITY) -> Result<(), NtStatus> {
          trace!("{}", function!());
          let state = check_state!(self)?;
-@@ -3365,11 +3775,11 @@ impl Adapter {
+@@ -3343,11 +3797,11 @@ impl Adapter {
                              D3DKMDT_MODE_PREFERENCE::D3DKMDT_MP_NOTPREFERRED
                          };
  
@@ -543,7 +602,7 @@ index e6bc177..0d938b4 100644
                          target_mode_set.add_mode_autorelease(mode_info)?;
                      }
 diff --git a/gpu-wddm/src/lib.rs b/gpu-wddm/src/lib.rs
-index 05f4513..996dd55 100644
+index 6c0ef60..ca2b223 100644
 --- a/gpu-wddm/src/lib.rs
 +++ b/gpu-wddm/src/lib.rs
 @@ -154,6 +154,8 @@ const BUILD_DATE:    &'static str = env!("BUILD_DATE");
@@ -569,16 +628,18 @@ index 05f4513..996dd55 100644
  
      initial_data.DxgkDdiAddDevice = Some(add_device);
      initial_data.DxgkDdiStartDevice = Some(start_device);
-@@ -242,14 +243,15 @@ pub unsafe extern "C" fn driver_entry(
+@@ -242,6 +243,10 @@ pub unsafe extern "C" fn driver_entry(
      initial_data.DxgkDdiControlInterrupt = Some(control_interrupt);
      initial_data.DxgkDdiGetScanLine = Some(get_scan_line);
  
--    initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = Some(set_vidpn_source_address_with_multiplane_overlay);
-+    // Leave MPO DDIs unset (SupportMultiPlaneOverlay = 0); WDDM 2.2+ rejects partial MPO1/2 without MPO3/GetMultiPlaneOverlayCaps.
-+    // initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = Some(set_vidpn_source_address_with_multiplane_overlay);
++    // Required even with SupportMultiPlaneOverlay = 0: Windows 11 Sign Out / desktop switch /
++    // driver unload runs VidSchiSetFlipDevice(bDisablePlanes=1) -> VidSchiSubmitDisablePlanesFlip,
++    // which unconditionally invokes DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay at DIRQL
++    // (0xD1 NULL-PC BSOD if unset). Leave CheckMPO/MPO2 unset so SupportMultiPlaneOverlay stays 0.
+     initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = Some(set_vidpn_source_address_with_multiplane_overlay);
  
      // WDDMv1.3
-     initial_data.DxgkDdiGetNodeMetadata = Some(get_node_metadata);
+@@ -249,7 +254,7 @@ pub unsafe extern "C" fn driver_entry(
      initial_data.DxgkDdiControlInterrupt2 = Some(control_interrupt2);
      initial_data.DxgkDdiFormatHistoryBuffer = Some(format_history_buffer);
      initial_data.DxgkDdiCalibrateGpuClock = Some(calibrate_gpu_clock);
@@ -587,7 +648,7 @@ index 05f4513..996dd55 100644
  
      // WDDMv2
      //initial_data.DxgkDdiRenderGdi = Some(render_gdi);
-@@ -258,14 +260,19 @@ pub unsafe extern "C" fn driver_entry(
+@@ -258,14 +263,19 @@ pub unsafe extern "C" fn driver_entry(
      initial_data.DxgkDdiGetRootPageTableSize = Some(get_root_page_table_size);
      initial_data.DxgkDdiMapCpuHostAperture = Some(map_cpu_host_aperture);
      initial_data.DxgkDdiUnmapCpuHostAperture = Some(unmap_cpu_host_aperture);
@@ -609,7 +670,7 @@ index 05f4513..996dd55 100644
      // WDDM2.2
      //initial_data.DxgkDdiCreateHwContext = Some(create_hw_context);
      //initial_data.DxgkDdiDestroyHwContext = Some(destroy_hw_context);
-@@ -275,8 +282,17 @@ pub unsafe extern "C" fn driver_entry(
+@@ -275,8 +285,17 @@ pub unsafe extern "C" fn driver_entry(
      //initial_data.DxgkDdiSwitchToHwContextList = Some(switch_to_hw_context_list);
      //initial_data.DxgkDdiResetHwEngine = Some(reset_hw_engine);
  
@@ -628,7 +689,7 @@ index 05f4513..996dd55 100644
  
      if !status.is_success() {
          error!("failed to initialize: {:x?}", status);
-@@ -1539,6 +1555,7 @@ unsafe extern "C" fn submit_command(adapter: HANDLE, submit_command: *const DXGK
+@@ -1539,6 +1558,7 @@ unsafe extern "C" fn submit_command(adapter: HANDLE, submit_command: *const DXGK
  }
  
  unsafe extern "C" fn is_supported_vidpn(adapter: HANDLE, is_supported_vidpn: *mut DXGKARG_ISSUPPORTEDVIDPN) -> NTSTATUS {
@@ -636,7 +697,7 @@ index 05f4513..996dd55 100644
      trace!("{}", function!());
      let gpu = check_handle!(adapter: Adapter);
      let is_supported_vidpn = check_arg!(mut is_supported_vidpn);
-@@ -1573,6 +1590,7 @@ unsafe extern "C" fn recommend_vidpn_topology(adapter: HANDLE, recommend_vidpn_t
+@@ -1573,6 +1593,7 @@ unsafe extern "C" fn recommend_vidpn_topology(adapter: HANDLE, recommend_vidpn_t
  }
  
  unsafe extern "C" fn recommend_monitor_modes(adapter: HANDLE, recommend_monitor_modes: *const DXGKARG_RECOMMENDMONITORMODES) -> NTSTATUS {
@@ -644,7 +705,7 @@ index 05f4513..996dd55 100644
      trace!("{}", function!());
  
      let gpu = check_handle!(adapter: Adapter);
-@@ -1588,6 +1606,7 @@ unsafe extern "C" fn recommend_monitor_modes(adapter: HANDLE, recommend_monitor_
+@@ -1588,6 +1609,7 @@ unsafe extern "C" fn recommend_monitor_modes(adapter: HANDLE, recommend_monitor_
  }
  
  unsafe extern "C" fn enum_vidpn_cofunc_modality(adapter: HANDLE, enum_cofunc_modality: *const DXGKARG_ENUMVIDPNCOFUNCMODALITY) -> NTSTATUS {
@@ -652,7 +713,7 @@ index 05f4513..996dd55 100644
      trace!("{}", function!());
  
      let gpu = check_handle!(adapter: Adapter);
-@@ -1630,6 +1649,7 @@ unsafe extern "C" fn set_vidpn_source_address(adapter: HANDLE, set_vidpn_source_
+@@ -1630,6 +1652,7 @@ unsafe extern "C" fn set_vidpn_source_address(adapter: HANDLE, set_vidpn_source_
  }
  
  unsafe extern "C" fn commit_vidpn(adapter: HANDLE, commit_vidpn: *const DXGKARG_COMMITVIDPN) -> NTSTATUS {
@@ -660,7 +721,48 @@ index 05f4513..996dd55 100644
      trace!("{}", function!());
  
      let gpu = check_handle!(adapter: Adapter);
-@@ -2077,6 +2097,29 @@ unsafe extern "C" fn set_stable_power_state(adapter: HANDLE, stable_power_state:
+@@ -2043,21 +2066,27 @@ unsafe extern "C" fn destroy_process(adapter: HANDLE, process: HANDLE) -> NTSTAT
+     STATUS::SUCCESS.to_u32()
+ }
+ 
+-unsafe extern "C" fn set_vidpn_source_address_with_multiplane_overlay(adapter: HANDLE, set_vidpn_source_address_with_multiplane_overlay: *const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY) -> NTSTATUS {
+-    let set_vidpn_source_address_with_multiplane_overlay = check_arg!(set_vidpn_source_address_with_multiplane_overlay);
+-    error!("{}: not implemented: {:?}", function!(), set_vidpn_source_address_with_multiplane_overlay);
+-
+-    let planes = slice_from_raw_parts(set_vidpn_source_address_with_multiplane_overlay.pPlanes, set_vidpn_source_address_with_multiplane_overlay.PlaneCount as _);
+-
+-    let disabling_planes = planes.iter().fold(true, |d, plane| d && plane.Enabled == 0);
+-
+-    for plane in planes {
+-        error!("{}: plane {:?}", function!(), plane);
++unsafe extern "C" fn set_vidpn_source_address_with_multiplane_overlay(
++    _adapter: HANDLE,
++    arg: *const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY,
++) -> NTSTATUS {
++    // Runs at DIRQL inside KeSynchronizeExecution (VidSchiExecuteMmIoFlipMultiPlaneOverlayAtISR):
++    // must stay lock-free, allocation-free, and log-free on the disable-planes path.
++    if arg.is_null() {
++        return STATUS::INVALID_PARAMETER.to_u32();
++    }
++    let arg = unsafe { &*arg };
++    let count = arg.PlaneCount as usize;
++    if count == 0 {
++        return STATUS::SUCCESS.to_u32();
++    }
++    if arg.pPlanes.is_null() {
++        return STATUS::INVALID_PARAMETER.to_u32();
+     }
+ 
+-    // This started failing in WDDM2.something on driver unload for whatever reason
+-    if disabling_planes {
+-        return STATUS::SUCCESS.to_u32()
++    let planes = slice_from_raw_parts(arg.pPlanes, count);
++    if planes.iter().all(|plane| plane.Enabled == 0) {
++        return STATUS::SUCCESS.to_u32();
+     }
+ 
+     STATUS::NOT_IMPLEMENTED.to_u32()
+@@ -2077,6 +2106,29 @@ unsafe extern "C" fn set_stable_power_state(adapter: HANDLE, stable_power_state:
      error!("{}: not implemented", function!());
  }
  
@@ -690,19 +792,6 @@ index 05f4513..996dd55 100644
  unsafe extern "C" fn set_video_protected_region(adapter: HANDLE, set_video_protected_region: *const DXGKARG_SETVIDEOPROTECTEDREGION) -> NTSTATUS {
      error!("{}: not implemented", function!());
      STATUS::NOT_IMPLEMENTED.to_u32()
-diff --git a/gpu-wddm/src/queue.rs b/gpu-wddm/src/queue.rs
-index f35aa56..ae617ba 100644
---- a/gpu-wddm/src/queue.rs
-+++ b/gpu-wddm/src/queue.rs
-@@ -2144,7 +2144,7 @@ impl GpuChannel {
-         map_virtio_error!(hdr.check_type(commands::Command::OK_CAPSET))?;
- 
-         let bytes = output.into_boxed(size_of::<commands::CtrlHeader>())?;
--        if matches!(id, CapsetId::Drm) {
-+        if matches!(id, CapsetId::Drm) && info.version == 0 {
-             self.data.backing_chunk.store(crate::guest_backing::host_chunk(&bytes) as u32, Ordering::Relaxed);
-         }
-         Ok(bytes)
 diff --git a/util/ewdk/src/lib.rs b/util/ewdk/src/lib.rs
 index 09188ef..049c79a 100644
 --- a/util/ewdk/src/lib.rs

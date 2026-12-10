@@ -1,17 +1,8 @@
 diff --git a/gpu-wddm/src/adapter.rs b/gpu-wddm/src/adapter.rs
-index 0432253..a1cd98b 100644
+index aa2ebda..3b13a25 100644
 --- a/gpu-wddm/src/adapter.rs
 +++ b/gpu-wddm/src/adapter.rs
-@@ -1212,7 +1212,7 @@ impl ThermalWorker {
-         self.state.stop.store(true, Ordering::Release);
-         self.state.wake.set();
-         if let Some(t) = self.thread.take() {
--            let _ = t.join(NtTime::relative_ms(2000));
-+            let _ = t.join(NtTime::infinite());
-         }
-     }
- }
-@@ -1237,6 +1237,8 @@ pub struct Adapter {
+@@ -921,6 +921,8 @@ pub struct Adapter {
      /// Callback data needed to rebuild the transport after a TDR reset.
      start_info: Option<DXGK_START_INFO>,
      start_interface: Option<DXGKRNL_INTERFACE>,
@@ -20,7 +11,7 @@ index 0432253..a1cd98b 100644
  }
  
  pub const PAGING_DMA_BUFFER_SIZE: u32 = 128 * 1024;
-@@ -1368,6 +1370,7 @@ impl Adapter {
+@@ -1034,6 +1036,7 @@ impl Adapter {
              thermal_worker: None,
              start_info: None,
              start_interface: None,
@@ -28,7 +19,7 @@ index 0432253..a1cd98b 100644
          }? NtStatus)
      }
  
-@@ -1591,6 +1594,7 @@ impl Adapter {
+@@ -1257,6 +1260,7 @@ impl Adapter {
              source_target_map <- init_array_from_fn(|_| SmallVec::new()),
          }? NtStatus))?;
  
@@ -36,7 +27,7 @@ index 0432253..a1cd98b 100644
          let state = self.state.as_mut().unwrap();
          crate::bringup::record("StartStage", 8);
          state.queue_handler.start_handler_thread()?;
-@@ -2431,17 +2435,37 @@ impl Adapter {
+@@ -1954,6 +1958,26 @@ impl Adapter {
          }
      }
  
@@ -54,16 +45,16 @@ index 0432253..a1cd98b 100644
 +            );
 +        }
 +        self.interrupts_enabled.store(false, Ordering::SeqCst);
++        // DxgkCbSynchronizeExecution only synchronizes with the DIRQL ISR, not an
++        // in-flight handle_dpc() already executing on another core. Drain all queued
++        // and running DPCs before tearing down `self.state`.
++        unsafe { wdk::wdm::KeFlushQueuedDpcs(); }
 +    }
 +
      pub fn stop(&mut self) -> Result<(), NtStatus> {
          trace!("{}", function!());
  
--        if let Some(tw) = self.thermal_worker.take() {
--            tw.stop();
--        }
-         let result = if let Some(flip_timer) = self.flip_timer.take() {
-             flip_timer.stop()
+@@ -1962,6 +1986,10 @@ impl Adapter {
          } else {
              Ok(())
          };
@@ -71,13 +62,10 @@ index 0432253..a1cd98b 100644
 +        if let Some(state) = self.state.as_mut() {
 +            state.queue_handler.begin_reset();
 +        }
-+        if let Some(tw) = self.thermal_worker.take() {
-+            tw.stop();
-+        }
          // take would overflow the stack lol, safe language btw
          self.state.clear();
  
-@@ -2463,11 +2487,15 @@ impl Adapter {
+@@ -1983,6 +2011,7 @@ impl Adapter {
          };
          crate::bringup::record("TdrResetStage", 3);
  
@@ -85,15 +73,7 @@ index 0432253..a1cd98b 100644
          if let Some(state) = self.state.as_mut() {
              crate::bringup::record("TdrResetStage", 4);
              state.queue_handler.begin_reset();
-             crate::bringup::record("TdrResetStage", 5);
-         }
-+        if let Some(tw) = self.thermal_worker.take() {
-+            tw.stop();
-+        }
-         self.state.clear();
-         crate::bringup::record("TdrResetStage", 6);
- 
-@@ -2505,6 +2533,9 @@ impl Adapter {
+@@ -2025,6 +2054,9 @@ impl Adapter {
  
      pub fn handle_interrupt(&mut self, msg: u32) -> bool {
          //trace!("{}", function!());
@@ -103,7 +83,7 @@ index 0432253..a1cd98b 100644
          let Ok(state) = check_state_mut!(self) else {
              return false;
          };
-@@ -2522,6 +2553,9 @@ impl Adapter {
+@@ -2042,6 +2074,9 @@ impl Adapter {
  
      pub fn handle_dpc(&self) {
          //trace!("{}", function!());
@@ -113,7 +93,7 @@ index 0432253..a1cd98b 100644
          let Ok(state) = check_state!(self) else {
              return;
          };
-@@ -3934,3 +3968,9 @@ impl Adapter {
+@@ -3409,3 +3444,9 @@ impl Adapter {
      }
  
  }
@@ -124,10 +104,10 @@ index 0432253..a1cd98b 100644
 +    }
 +}
 diff --git a/gpu-wddm/src/queue.rs b/gpu-wddm/src/queue.rs
-index 6923607..daa6d95 100644
+index 07c1cfc..676cbda 100644
 --- a/gpu-wddm/src/queue.rs
 +++ b/gpu-wddm/src/queue.rs
-@@ -3062,21 +3062,24 @@ impl QueueHandler {
+@@ -3035,21 +3035,30 @@ impl QueueHandler {
          }
          info!("{}: queue handler thread stopped", function!());
  
@@ -145,9 +125,14 @@ index 6923607..daa6d95 100644
          crate::bringup::record("TdrResetStage", 17);
          self.pci_transport.set_status(reset_status);
          crate::bringup::record("TdrResetStage", 18);
--        while self.pci_transport.get_status() != reset_status {
-+        for _ in 0..10_000_000u32 {
-+            if self.pci_transport.get_status() == reset_status {
++        let (start, freq) = ke_query_performance_counter();
++        let deadline = start.saturating_add(freq.saturating_mul(2));
++        let mut iters = 0u32;
+         while self.pci_transport.get_status() != reset_status {
++            iters = iters.saturating_add(1);
++            let (now, _) = ke_query_performance_counter();
++            if (freq > 0 && now >= deadline) || iters >= 10_000_000 {
++                warn!("{}: virtio device reset ack timed out after 2s", function!());
 +                break;
 +            }
              core::hint::spin_loop();

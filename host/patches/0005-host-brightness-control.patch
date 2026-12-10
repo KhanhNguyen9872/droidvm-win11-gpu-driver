@@ -2,15 +2,16 @@ diff --git a/src/virglrenderer.c b/src/virglrenderer.c
 index 708acbb..d562ecb 100644
 --- a/src/virglrenderer.c
 +++ b/src/virglrenderer.c
-@@ -35,9 +35,11 @@
+@@ -35,11 +35,12 @@
  #if defined(__linux__)
  #include <linux/udmabuf.h>
  #include <dirent.h>
-+#include <pthread.h>
+ #include <pthread.h>
  #include <stdlib.h>
  #include <string.h>
  #include <sys/ioctl.h>
 +#include <sys/wait.h>
+ #include <time.h>
  #endif
  
  #include "pipe/p_state.h"

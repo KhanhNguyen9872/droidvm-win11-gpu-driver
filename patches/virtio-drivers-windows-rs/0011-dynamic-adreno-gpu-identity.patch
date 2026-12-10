@@ -132,7 +132,7 @@ index b03dd53..a085824 100644
                          gpu_architecture: [0u16; 32],
                      };
 -                    write_utf16_fixed(&mut out.bios_version, "DroidVM-Turnip");
--                    write_utf16_fixed(&mut out.gpu_architecture, "Adreno 750");
+-                    write_utf16_fixed(&mut out.gpu_architecture, "VirtIO-GPU");
 +                    write_utf16_fixed(&mut out.bios_version, "DroidVM-Turnip");
 +                    let chip_id = DETECTED_CHIP_ID.load(Ordering::Acquire);
 +                    let gpu_id = DETECTED_GPU_ID.load(Ordering::Relaxed);

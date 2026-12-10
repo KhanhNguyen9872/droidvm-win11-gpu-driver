@@ -2,7 +2,7 @@ diff --git a/gpu-wddm/src/adapter.rs b/gpu-wddm/src/adapter.rs
 index 34326b8..8e21a4c 100644
 --- a/gpu-wddm/src/adapter.rs
 +++ b/gpu-wddm/src/adapter.rs
-@@ -1110,6 +1110,51 @@ static THERMAL_WAKE_PTR: AtomicPtr<KeEvent> = AtomicPtr::new(null_mut());
+@@ -1110,6 +1110,51 @@ static THERMAL_WAKE: SpinMutex<Option<SendWakeEvent>> = SpinMutex::new(None);
  static BRIGHTNESS_SUPPORTED: AtomicBool = AtomicBool::new(false);
  static BRIGHTNESS_CURRENT_PCT: AtomicU32 = AtomicU32::new(70);
  static BRIGHTNESS_PENDING_PCT: AtomicI32 = AtomicI32::new(-1);
@@ -68,9 +68,9 @@ index 34326b8..8e21a4c 100644
 +        return;
 +    }
      BRIGHTNESS_PENDING_PCT.store(clamped as i32, Ordering::Release);
-     let wake = THERMAL_WAKE_PTR.load(Ordering::Acquire);
-     if !wake.is_null() {
-         unsafe { (*wake).set(); }
+     let wake = THERMAL_WAKE.lock().as_ref().map(|w| w.0.clone());
+     if let Some(ev) = wake {
+         ev.set();
      }
 @@ -1142,7 +1195,10 @@ pub fn host_brightness_request_set(pct: u8) {
  fn probe_host_brightness_now(chan: &GpuChannel, drm_size: u32) {
@@ -217,9 +217,11 @@ index 34326b8..8e21a4c 100644
  }
  
  fn load_cached_thermal() -> HostThermalCaps {
-@@ -1267,17 +1432,28 @@ impl ThermalWorker {
-         let state_ptr: *mut ThermalWorkerState = &mut *state;
-         fn worker_main(ctx: &mut ThermalWorkerState) {
+@@ -1267,18 +1432,29 @@ impl ThermalWorker {
+         fn worker_main(arg: &mut ThermalThreadArg) {
+             let Some(ctx) = arg.state.take() else {
+                 return;
+             };
              // Wait up to 2s after StartDevice before initial warm-up poll, or wake early on brightness set.
              let _ = ctx.wake.wait(NtTime::relative_ms(2000));
              if !ctx.stop.load(Ordering::Acquire) {
