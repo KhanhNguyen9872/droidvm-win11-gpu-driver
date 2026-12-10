@@ -1,0 +1,60 @@
+diff --git a/src/drm/drm2kgsl/drm2kgsl_renderer.c b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+index 91576f8..126d47b 100644
+--- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
++++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
+@@ -736,10 +736,12 @@ kgsl_pwr_on_submit(int fd, uint32_t ctx_id)
+       rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / elapsed);
+       g_pwr_win_start_ns = now;
+       g_pwr_win_subs = 0;
+-   } else if (elapsed > 0) {
+-      rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / elapsed);
+    } else {
+-      rate = 0;
++      /* Divide by the full 250 ms window while accumulating so a 2-IB DWM
++       * repaint burst 4 ms after window reset does not compute 250/s and
++       * false-trigger PWR_MAX on idle desktop.  Real 3D workloads still trip
++       * enter immediately once enough submits land inside the 250 ms window. */
++      rate = (uint32_t)((g_pwr_win_subs * 1000000000ull) / KGSL_PWR_WIN_NS);
+    }
+ 
+    was_hot = g_pwr_hot;
+@@ -1127,6 +1129,22 @@ kgsl_import_dmabuf(int fd, int dmabuf_fd, uint32_t kgsl_flags)
+ #ifndef MADV_COLLAPSE
+ #define MADV_COLLAPSE 25
+ #endif
++
++static pthread_once_t g_udmabuf_once = PTHREAD_ONCE_INIT;
++static int g_udmabuf_fd = -1;
++
++static void
++kgsl_udmabuf_open_once(void)
++{
++   g_udmabuf_fd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++}
++
++static int
++kgsl_get_udmabuf_fd(void)
++{
++   pthread_once(&g_udmabuf_once, kgsl_udmabuf_open_once);
++   return g_udmabuf_fd;
++}
+ /*
+  * Allocate BO backing store that crosvm's GuestAccept share can actually pin.
+  *
+@@ -1198,7 +1216,7 @@ kgsl_alloc_thp_bo(int fd, uint64_t size, uint32_t kgsl_flags, int *out_dmabuf)
+     * same non-movable reserve folio, so the BO stays zero-copy.  KGSL's dma_buf
+     * attachment holds a ref to the udmabuf, so its fd can close after import.
+     */
+-   int udev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++   int udev = kgsl_get_udmabuf_fd();
+    if (udev < 0) {
+       drm_err("open /dev/udmabuf failed: %s", strerror(errno));
+       close(memfd);
+@@ -1211,7 +1229,6 @@ kgsl_alloc_thp_bo(int fd, uint64_t size, uint32_t kgsl_flags, int *out_dmabuf)
+       .size = map_size,
+    };
+    int udmabuf = ioctl(udev, UDMABUF_CREATE, &uc);
+-   close(udev);
+    if (udmabuf < 0) {
+       drm_err("UDMABUF_CREATE failed: %s", strerror(errno));
+       close(memfd);
