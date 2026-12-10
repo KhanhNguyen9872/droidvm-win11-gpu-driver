@@ -77,8 +77,14 @@ ddk_headers "$D11/include/winddk" >/dev/null
 # UMDs use their own uapi header (include/virtio_wddm_uapi.h). The KMD parses
 # the newer ReuseBlob/Primary allocation extensions by private-data size
 # (+12/+32 bytes, adapter.rs), so the two headers are intentionally not synced.
-LTO=-flto; [ "$ARCH" = x86 ] || [ "$ARCH" = arm64ec ] && LTO=
-make -C "$D11" -j"$JOBS" PREFIX=$PREFIX BUILD_DIR=build-$TAG LTO=$LTO
+if [ "$ARCH" = arm64 ]; then
+  LTO="-flto -O3 -DNDEBUG -march=armv8.2-a+fp16+dotprod+rcpc"
+elif [ "$ARCH" = arm64ec ]; then
+  LTO="-O3 -DNDEBUG -march=armv8.2-a+fp16+dotprod+rcpc"
+else
+  LTO="-O3 -DNDEBUG"
+fi
+make -C "$D11" -j"$JOBS" PREFIX=$PREFIX BUILD_DIR=build-$TAG LTO="$LTO"
 cp "$D11/build-$TAG/dist/dx11um_virtio.dll" "$OUT/"
 if [ "$ARCH" != arm64ec ] && [ -f "$D11/mft/droidvm_mft_encoder.c" ]; then
   MFT_CFLAGS="-O2 -std=c99 -Wall -Wextra -Wno-unused-parameter -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -fno-strict-aliasing -DVMEDIA_CLIENT_STATIC"
@@ -110,7 +116,7 @@ endstep
 step "dx12um_virtio.dll"
 D12=$SRC/virtio-d3d12
 ddk_headers "$D12/include/winddk" >/dev/null
-make -C "$D12" -j"$JOBS" PREFIX=$PREFIX BUILD_DIR=build-$TAG LTO=$LTO VKD3D_SRC="$VK" VKD3D_BUILD="$VKB" D3D11_DIR="$D11"
+make -C "$D12" -j"$JOBS" PREFIX=$PREFIX BUILD_DIR=build-$TAG LTO="$LTO" VKD3D_SRC="$VK" VKD3D_BUILD="$VKB" D3D11_DIR="$D11"
 cp "$D12/build-$TAG/dist/dx12um_virtio.dll" "$OUT/"
 endstep
 
@@ -146,12 +152,16 @@ endstep
 step "droidvm_vulkan.dll (Khronos Vulkan-Loader)"
 VH=$SRC/vulkan-headers-install
 [ -d "$VH" ] || { cmake -S "$SRC/Vulkan-Headers" -B "$SRC/build-vh" -G Ninja -DCMAKE_INSTALL_PREFIX="$VH" >/dev/null; cmake --install "$SRC/build-vh" >/dev/null; }
-case $ARCH in arm64|arm64ec) PROC=ARM64 ;; x86) PROC=x86 ;; esac
+case $ARCH in
+  arm64|arm64ec) PROC=ARM64; VL_CFLAGS="-O3 -DNDEBUG -march=armv8.2-a+fp16+dotprod+rcpc" ;;
+  x86)           PROC=x86;   VL_CFLAGS="-O3 -DNDEBUG" ;;
+esac
 LB=$SRC/build-vulkan-loader-$TAG
 cmake -S "$SRC/Vulkan-Loader" -B "$LB" -G Ninja \
   -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=$PROC \
   -DCMAKE_C_COMPILER=$PREFIX-clang -DCMAKE_CXX_COMPILER=$PREFIX-clang++ \
   -DCMAKE_RC_COMPILER=$PREFIX-windres -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS_RELEASE="$VL_CFLAGS" -DCMAKE_CXX_FLAGS_RELEASE="$VL_CFLAGS" \
   -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF -DUSE_MASM=OFF -DUSE_GAS=OFF \
   -DVULKAN_HEADERS_INSTALL_DIR="$VH"
 cmake --build "$LB" -j "$JOBS"
