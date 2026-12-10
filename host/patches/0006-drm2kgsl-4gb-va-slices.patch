@@ -2,7 +2,18 @@ diff --git a/src/drm/drm2kgsl/drm2kgsl_renderer.c b/src/drm/drm2kgsl/drm2kgsl_re
 index 7ad7b7f..e8c4b12 100644
 --- a/src/drm/drm2kgsl/drm2kgsl_renderer.c
 +++ b/src/drm/drm2kgsl/drm2kgsl_renderer.c
-@@ -3268,15 +3268,23 @@ drm2kgsl_renderer_init(int fd)
+@@ -106,6 +106,10 @@
+ static const uint64_t vbo_size_ladder[] = {
+    0x10000000000ull, /* 1 TiB   */
+    0x04000000000ull, /* 256 GiB */
++   0x03e00000000ull, /* 248 GiB (fits SM8650 256 GiB VA after ~2 MiB pre-probe allocs -> 62 x 4 GiB) */
++   0x03c00000000ull, /* 240 GiB (60 x 4 GiB) */
++   0x03800000000ull, /* 224 GiB (56 x 4 GiB) */
++   0x03000000000ull, /* 192 GiB (48 x 4 GiB) */
+    0x02000000000ull, /* 128 GiB */
+    0x01000000000ull, /* 64 GiB  */
+    0x00400000000ull, /* 16 GiB  */
+@@ -3268,15 +3272,23 @@ drm2kgsl_renderer_init(int fd)
      * per-context VA budget rather than handing turnip a slice too small to
      * allocate into. */
     {
