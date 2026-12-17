@@ -1,0 +1,524 @@
+diff --git a/gpu-wddm/src/adapter.rs b/gpu-wddm/src/adapter.rs
+index 8b56775..45cd98a 100644
+--- a/gpu-wddm/src/adapter.rs
++++ b/gpu-wddm/src/adapter.rs
+@@ -4049,7 +4049,7 @@ impl Adapter {
+             //info!("{}: pixels: {:?}", function!(), pixels);
+ 
+             for &scanout in targets {
+-                state.outputs[scanout as usize].as_ref().unwrap().update_cursor_bgra(scanout, &chan, set_pointer_shape.XHot, set_pointer_shape.YHot, pixels, stride)?;
++                state.outputs[scanout as usize].as_ref().unwrap().update_cursor_bgra(scanout, &chan, set_pointer_shape.Width, set_pointer_shape.Height, set_pointer_shape.XHot, set_pointer_shape.YHot, pixels, stride)?;
+             }
+         } else if set_pointer_shape.Flags.Monochrome() {
+             trace!("{}: monochrome cursor: w {}, h {}, stride {}, xhot {}, yhot {}", function!(), set_pointer_shape.Width, set_pointer_shape.Height, set_pointer_shape.Pitch, set_pointer_shape.XHot, set_pointer_shape.YHot);
+@@ -4057,7 +4057,7 @@ impl Adapter {
+             let mask = slice_from_raw_parts(set_pointer_shape.pPixels as *const u8, height * stride * 2);
+ 
+             for &scanout in targets {
+-                state.outputs[scanout as usize].as_ref().unwrap().update_cursor_mono(scanout, &chan, set_pointer_shape.XHot, set_pointer_shape.YHot, mask, stride)?;
++                state.outputs[scanout as usize].as_ref().unwrap().update_cursor_mono(scanout, &chan, set_pointer_shape.Width, set_pointer_shape.Height, set_pointer_shape.XHot, set_pointer_shape.YHot, mask, stride)?;
+             }
+         } else if set_pointer_shape.Flags.MaskedColor() {
+             trace!("{}: masked color cursor: w {}, h {}, stride {}, xhot {}, yhot {}", function!(), set_pointer_shape.Width, set_pointer_shape.Height, set_pointer_shape.Pitch, set_pointer_shape.XHot, set_pointer_shape.YHot);
+@@ -4065,7 +4065,7 @@ impl Adapter {
+             let masked_color = slice_from_raw_parts(set_pointer_shape.pPixels as *const u8, height * stride);
+ 
+             for &scanout in targets {
+-                state.outputs[scanout as usize].as_ref().unwrap().update_cursor_masked_color(scanout, &chan, set_pointer_shape.XHot, set_pointer_shape.YHot, masked_color, stride)?;
++                state.outputs[scanout as usize].as_ref().unwrap().update_cursor_masked_color(scanout, &chan, set_pointer_shape.Width, set_pointer_shape.Height, set_pointer_shape.XHot, set_pointer_shape.YHot, masked_color, stride)?;
+             }
+ 
+             //for y in 0..height {
+@@ -4148,7 +4148,14 @@ impl Adapter {
+         trace!("{}", function!());
+         let state = check_state!(self)?;
+ 
+-        check_vidpn_present_path(state.num_scanouts, present_path)
++        check_vidpn_present_path(state.num_scanouts, present_path)?;
++        if let Some(rot) = rotation_from_vidpn(present_path.ContentTransformation.Rotation) {
++            let tgt = present_path.VidPnTargetId as usize;
++            if let Some(output) = state.outputs.get(tgt).and_then(Option::as_ref) {
++                output.set_rotation(present_path.VidPnTargetId, &state.queue_handler.chan, rot);
++            }
++        }
++        Ok(())
+     }
+ 
+     // This can be mut as per the WDDM threading and synchronization model
+@@ -4212,6 +4219,7 @@ impl Adapter {
+ 
+         let mut targets = SmallVec::new();
+         let mut timer_updates: SmallVec<[(usize, u32, u32, u32); 4]> = SmallVec::new();
++        let mut rot_updates: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+         for path in 0..num_paths_for_source {
+             let target = topology.enum_path_targets_from_source(commit.AffectedVidPnSourceId, path).inspect_err(|e|
+                 error!("{}: failed to get path target {} for source {}: {:?}", function!(), path, commit.AffectedVidPnSourceId, e)
+@@ -4226,6 +4234,10 @@ impl Adapter {
+                 error!("{}: invalid path info for source {}, target {}: {:?}", function!(), commit.AffectedVidPnSourceId, target, e)
+             )?;
+ 
++            if let Some(rot) = rotation_from_vidpn(path_info.ContentTransformation.Rotation) {
++                rot_updates.push((target, rot));
++            }
++
+             let target_hz = vidpn.acquire_target_mode_set_autorelease(target)
+                 .ok()
+                 .and_then(|tms| {
+@@ -4254,6 +4266,12 @@ impl Adapter {
+ 
+         state.source_target_map[commit.AffectedVidPnSourceId as usize] = targets;
+ 
++        for (tgt, rot) in rot_updates {
++            if let Some(output) = state.outputs.get(tgt as usize).and_then(Option::as_ref) {
++                output.set_rotation(tgt, &state.queue_handler.chan, rot);
++            }
++        }
++
+         if let Some(flip_timer) = self.flip_timer.as_ref() {
+             for (tgt, w, h, hz) in timer_updates {
+                 if tgt < 16 {
+@@ -4283,6 +4301,7 @@ impl Adapter {
+             state.source_target_map[s].clear();
+         }
+         let mut timer_updates: SmallVec<[(usize, u32, u32, u32); 4]> = SmallVec::new();
++        let mut rot_updates: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+         let mut path_iter = VidPnPathInfoIter::new(&topology)?;
+         while let Some(path) = path_iter.try_next()? {
+             let src = path.VidPnSourceId as usize;
+@@ -4290,6 +4309,9 @@ impl Adapter {
+             if src >= state.source_target_map.len() || tgt >= state.outputs.len() {
+                 continue;
+             }
++            if let Some(rot) = rotation_from_vidpn(path.ContentTransformation.Rotation) {
++                rot_updates.push((path.VidPnTargetId, rot));
++            }
+             let target_hz = vidpn.acquire_target_mode_set_autorelease(path.VidPnTargetId)
+                 .ok()
+                 .and_then(|tms| {
+@@ -4316,6 +4338,11 @@ impl Adapter {
+             }
+             state.source_target_map[src].push(path.VidPnTargetId);
+         }
++        for (tgt, rot) in rot_updates {
++            if let Some(output) = state.outputs.get(tgt as usize).and_then(Option::as_ref) {
++                output.set_rotation(tgt, &state.queue_handler.chan, rot);
++            }
++        }
+         if let Some(flip_timer) = self.flip_timer.as_ref() {
+             for (tgt, w, h, hz) in timer_updates {
+                 if tgt < 16 {
+diff --git a/gpu-wddm/src/vidpn.rs b/gpu-wddm/src/vidpn.rs
+index 2a106fb..a6d3969 100644
+--- a/gpu-wddm/src/vidpn.rs
++++ b/gpu-wddm/src/vidpn.rs
+@@ -17,6 +17,7 @@ use core::{
+     },
+ };
+ use alloc::{
++    vec,
+     vec::Vec,
+     boxed::Box,
+     sync::{
+@@ -1261,8 +1262,29 @@ impl Into<u32> for BGRA {
+     }
+ }
+ 
++pub const CURSOR_ROT_0: u32 = 0;
++pub const CURSOR_ROT_90: u32 = 1;
++pub const CURSOR_ROT_180: u32 = 2;
++pub const CURSOR_ROT_270: u32 = 3;
++
++pub fn rotation_from_vidpn(rot: D3DKMDT_VIDPN_PRESENT_PATH_ROTATION) -> Option<u32> {
++    match rot {
++        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_IDENTITY => Some(CURSOR_ROT_0),
++        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_ROTATE90 => Some(CURSOR_ROT_90),
++        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_ROTATE180 => Some(CURSOR_ROT_180),
++        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_ROTATE270 => Some(CURSOR_ROT_270),
++        _ => None,
++    }
++}
++
+ pub struct Cursor {
+     pixels: Framebuffer,
++    raw_pixels: Box<[u8]>,
++    raw_size: (u32, u32),
++    raw_hotspot: (u32, u32),
++    raw_position: (i32, i32),
++    applied_rotation: u32,
++    applied_clip: (u32, u32),
+     hotspot: (u32, u32),
+     position: (u32, u32),
+     hidden: bool,
+@@ -1278,40 +1300,135 @@ impl Cursor {
+     pub fn try_new(chan: &GpuChannel, width: u32, height: u32, x_hot: u32, y_hot: u32, x: u32, y: u32) -> Result<Self, NtStatus> {
+         // A8R8G8B8UNORM
+         let pixels = Framebuffer::try_new(chan, width, height, commands::Format::B8G8R8A8UNORM)?;
++        let raw_pixels = vec![0u8; (width as usize) * (height as usize) * 4].into_boxed_slice();
+         let hotspot = (x_hot, y_hot);
+         let position = (x, y);
+         let hidden = false;
+ 
+         Ok(Self {
+             pixels,
++            raw_pixels,
++            raw_size: (0, 0),
++            raw_hotspot: hotspot,
++            raw_position: (x as i32, y as i32),
++            applied_rotation: CURSOR_ROT_0,
++            applied_clip: (0, 0),
+             hotspot,
+             position,
+             hidden,
+         })
+     }
+ 
+-    pub fn set_position(&mut self, x: u32, y: u32) {
+-        self.position = (x, y);
++    pub fn set_raw_hotspot(&mut self, x_hot: u32, y_hot: u32) {
++        self.raw_hotspot = (x_hot, y_hot);
+     }
+ 
+-    pub fn set_hotspot(&mut self, x_hot: u32, y_hot: u32) {
+-        self.hotspot = (x_hot, y_hot);
++    /// Transform logical desktop cursor coordinates `(raw_position + raw_hotspot)`
++    /// into physical scanout coordinates according to the active VidPN path rotation,
++    /// then compute the rotated hotspot, clamped virtio-gpu origin, and negative-origin
++    /// clip so the rotated hotspot lands on the exact physical scanout pixel
++    /// (matching dxgkrnl's SetPointerPositionForDisplaySource, even at screen edges
++    /// where `origin < 0`).
++    fn compute_placement(&self, rotation: u32, mode_w: u32, mode_h: u32) -> ((u32, u32), (u32, u32), (u32, u32)) {
++        let src_w = self.raw_size.0.min(self.pixels.width);
++        let src_h = self.raw_size.1.min(self.pixels.height);
++        let (xh, yh) = self.raw_hotspot;
++        let (rot_xh, rot_yh) = if src_w == 0 || src_h == 0 {
++            (xh, yh)
++        } else {
++            match rotation {
++                CURSOR_ROT_90 => (yh, src_w.saturating_sub(1).saturating_sub(xh)),
++                CURSOR_ROT_180 => (
++                    src_w.saturating_sub(1).saturating_sub(xh),
++                    src_h.saturating_sub(1).saturating_sub(yh),
++                ),
++                CURSOR_ROT_270 => (src_h.saturating_sub(1).saturating_sub(yh), xh),
++                _ => (xh, yh),
++            }
++        };
++
++        let lx = self.raw_position.0 + (xh as i32);
++        let ly = self.raw_position.1 + (yh as i32);
++        let (px, py) = match rotation {
++            CURSOR_ROT_90 => (ly, (mode_h as i32) - 1 - lx),
++            CURSOR_ROT_180 => ((mode_w as i32) - 1 - lx, (mode_h as i32) - 1 - ly),
++            CURSOR_ROT_270 => ((mode_w as i32) - 1 - ly, lx),
++            _ => (lx, ly),
++        };
++
++        let pos_x = px - (rot_xh as i32);
++        let pos_y = py - (rot_yh as i32);
++        let clip_x = (-pos_x).max(0) as u32;
++        let clip_y = (-pos_y).max(0) as u32;
++        let send_x = pos_x.clamp(0, mode_w as i32) as u32;
++        let send_y = pos_y.clamp(0, mode_h as i32) as u32;
++        let send_xh = rot_xh.saturating_sub(clip_x);
++        let send_yh = rot_yh.saturating_sub(clip_y);
++
++        ((send_x, send_y), (send_xh, send_yh), (clip_x, clip_y))
+     }
+ 
+-    pub fn write_bgra(&mut self, src: &[u8], src_stride: usize) {
+-        if src_stride == 0 {
++    fn rebuild_pixels(&mut self, rotation: u32, clip_x: u32, clip_y: u32) {
++        let dst_w = self.pixels.width as usize;
++        let dst_h = self.pixels.height as usize;
++        let src_w = (self.raw_size.0 as usize).min(dst_w);
++        let src_h = (self.raw_size.1 as usize).min(dst_h);
++        let cx = clip_x as usize;
++        let cy = clip_y as usize;
++        let dst = self.pixels.pixels.as_mut();
++        dst.fill(0);
++
++        if src_w == 0 || src_h == 0 || cx >= dst_w || cy >= dst_h {
++            self.applied_rotation = rotation;
++            self.applied_clip = (clip_x, clip_y);
+             return;
+         }
+-        let dst_stride = (self.pixels.width as usize) * self.pixels.format.stride();
+-        let rows = (src.len() / src_stride).min(self.pixels.height as usize);
+-        let copy_len = src_stride.min(dst_stride);
+-        let pixels = self.pixels.pixels.as_mut();
+-        pixels.fill(0);
+ 
+-        for row in 0..rows {
+-            pixels[row * dst_stride..row * dst_stride + copy_len]
++        let raw = &self.raw_pixels;
++        for y in 0..src_h {
++            for x in 0..src_w {
++                let (rx, ry) = match rotation {
++                    CURSOR_ROT_90 => (y, src_w - 1 - x),
++                    CURSOR_ROT_180 => (src_w - 1 - x, src_h - 1 - y),
++                    CURSOR_ROT_270 => (src_h - 1 - y, x),
++                    _ => (x, y),
++                };
++                if rx < cx || ry < cy {
++                    continue;
++                }
++                let dx = rx - cx;
++                let dy = ry - cy;
++                if dx < dst_w && dy < dst_h {
++                    let s_off = (y * dst_w + x) * 4;
++                    let d_off = (dy * dst_w + dx) * 4;
++                    dst[d_off..d_off + 4].copy_from_slice(&raw[s_off..s_off + 4]);
++                }
++            }
++        }
++
++        self.applied_rotation = rotation;
++        self.applied_clip = (clip_x, clip_y);
++    }
++
++    pub fn write_bgra(&mut self, width: u32, height: u32, src: &[u8], src_stride: usize) {
++        if src_stride < 4 {
++            self.raw_size = (0, 0);
++            self.raw_pixels.fill(0);
++            return;
++        }
++        let dst_w = self.pixels.width as usize;
++        let dst_h = self.pixels.height as usize;
++        let dst_stride = dst_w * 4;
++        let w = (width as usize).min(src_stride / 4).min(dst_w);
++        let h = (height as usize).min(src.len() / src_stride).min(dst_h);
++        let copy_len = w * 4;
++        self.raw_pixels.fill(0);
++
++        for row in 0..h {
++            self.raw_pixels[row * dst_stride..row * dst_stride + copy_len]
+                 .copy_from_slice(&src[row * src_stride..row * src_stride + copy_len]);
+         }
++        self.raw_size = (w as u32, h as u32);
+     }
+ 
+     /// Virtio-gpu hardware cursors only support alpha-blended BGRA (no XOR/ROP mode).
+@@ -1348,15 +1465,17 @@ impl Cursor {
+         }
+     }
+ 
+-    pub fn write_mono(&mut self, mask: &[u8], mask_stride: usize) {
++    pub fn write_mono(&mut self, width: u32, height: u32, mask: &[u8], mask_stride: usize) {
+         if mask_stride == 0 {
++            self.raw_size = (0, 0);
++            self.raw_pixels.fill(0);
+             return;
+         }
+         let dst_w = self.pixels.width as usize;
+         let dst_h = self.pixels.height as usize;
+-        let w = (mask_stride * 8).min(dst_w);
+-        let h = (mask.len() / (mask_stride * 2)).min(dst_h);
+-        let pixels = self.pixels.pixels.as_mut();
++        let w = (width as usize).min(mask_stride * 8).min(dst_w);
++        let h = (height as usize).min(mask.len() / (mask_stride * 2)).min(dst_h);
++        let pixels = self.raw_pixels.as_mut();
+         pixels.fill(0);
+ 
+         let and_mask = &mask[..mask.len() / 2];
+@@ -1397,17 +1516,20 @@ impl Cursor {
+         if has_inverted {
+             Self::resolve_inverted(pixels, dst_w, w, h);
+         }
++        self.raw_size = (w as u32, h as u32);
+     }
+ 
+-    pub fn write_masked_color(&mut self, masked_color: &[u8], mask_stride: usize) {
++    pub fn write_masked_color(&mut self, width: u32, height: u32, masked_color: &[u8], mask_stride: usize) {
+         if mask_stride < 4 {
++            self.raw_size = (0, 0);
++            self.raw_pixels.fill(0);
+             return;
+         }
+         let dst_w = self.pixels.width as usize;
+         let dst_h = self.pixels.height as usize;
+-        let w = (mask_stride / 4).min(dst_w);
+-        let h = (masked_color.len() / mask_stride).min(dst_h);
+-        let pixels = self.pixels.pixels.as_mut();
++        let w = (width as usize).min(mask_stride / 4).min(dst_w);
++        let h = (height as usize).min(masked_color.len() / mask_stride).min(dst_h);
++        let pixels = self.raw_pixels.as_mut();
+         pixels.fill(0);
+ 
+         let mut has_inverted = false;
+@@ -1440,6 +1562,7 @@ impl Cursor {
+         if has_inverted {
+             Self::resolve_inverted(pixels, dst_w, w, h);
+         }
++        self.raw_size = (w as u32, h as u32);
+     }
+ 
+     pub fn transfer_pixels(&self, chan: &GpuChannel) -> Result<(), NtStatus> {
+@@ -1466,6 +1589,7 @@ pub struct VidPnOutput {
+     pub modes: Vec<MonitorMode>,
+     pub flipq: Arc<ArrayQueue<(Weak<Allocation>, u64, Option<u64>)>>,
+     pub cursor: SpinMutex<Option<Cursor>>,
++    pub rotation: AtomicU32,
+     // pub framebuffer: Option<(NonZero<u32>, Box<[u8]>)>, // res_id, buf
+ }
+ 
+@@ -1547,6 +1671,33 @@ impl VidPnOutput {
+             modes,
+             flipq,
+             cursor,
++            rotation: AtomicU32::new(CURSOR_ROT_0),
++        }
++    }
++
++    fn current_dimensions(&self) -> (u32, u32) {
++        if let Some(current_mode) = self.current_mode {
++            (self.modes[current_mode].width, self.modes[current_mode].height)
++        } else {
++            (self.modes[0].width, self.modes[0].height)
++        }
++    }
++
++    pub fn set_rotation(&self, scanout: u32, chan: &GpuChannel, rot: u32) {
++        let prev = self.rotation.swap(rot, Ordering::AcqRel);
++        if prev == rot {
++            return;
++        }
++        let (mode_w, mode_h) = self.current_dimensions();
++        let mut cursor = self.cursor.lock();
++        if let Some(cursor) = cursor.as_mut() {
++            let (pos, hot, (clip_x, clip_y)) = cursor.compute_placement(rot, mode_w, mode_h);
++            cursor.position = pos;
++            cursor.hotspot = hot;
++            cursor.rebuild_pixels(rot, clip_x, clip_y);
++            if !cursor.hidden {
++                let _ = cursor.transfer_pixels(chan).and_then(|()| cursor.update(chan, scanout));
++            }
+         }
+     }
+ 
+@@ -1566,80 +1717,90 @@ impl VidPnOutput {
+ 
+     pub fn move_cursor(&self, scanout: u32, chan: &GpuChannel, x: i32, y: i32) -> Result<(), NtStatus> {
+         let mut cursor = self.cursor.lock();
+-
+-        let (w, h) = if let Some(current_mode) = self.current_mode {
+-            (self.modes[current_mode].width, self.modes[current_mode].height)
+-        } else {
+-            (self.modes[0].width, self.modes[0].height)
+-        };
+-        let x = x.clamp(0, w as i32) as u32;
+-        let y = y.clamp(0, h as i32) as u32;
++        let (w, h) = self.current_dimensions();
++        let rot = self.rotation.load(Ordering::Acquire);
+ 
+         if let Some(cursor) = cursor.as_mut() {
+-            cursor.set_position(x, y);
+-
+-            if cursor.hidden {
++            cursor.raw_position = (x, y);
++            let (pos, hot, (clip_x, clip_y)) = cursor.compute_placement(rot, w, h);
++            cursor.position = pos;
++            cursor.hotspot = hot;
++
++            let need_rebuild = cursor.applied_rotation != rot || cursor.applied_clip != (clip_x, clip_y);
++            if need_rebuild {
++                cursor.rebuild_pixels(rot, clip_x, clip_y);
++                cursor.transfer_pixels(chan)?;
++                cursor.hidden = false;
++                cursor.update(chan, scanout)?;
++            } else if cursor.hidden {
+                 cursor.hidden = false;
+                 cursor.update(chan, scanout)?;
+             } else {
+                 cursor.r#move(chan, scanout)?;
+             }
+         } else {
+-            *cursor = Some(Cursor::try_new(chan, 64, 64, 0, 0, x, y)?);
++            let mut c = Cursor::try_new(chan, 64, 64, 0, 0, 0, 0)?;
++            c.raw_position = (x, y);
++            let (pos, hot, _) = c.compute_placement(rot, w, h);
++            c.position = pos;
++            c.hotspot = hot;
++            *cursor = Some(c);
+         }
+ 
+         Ok(())
+     }
+ 
+-    pub fn update_cursor_bgra(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, pixels: &[u8], stride: usize) -> Result<(), NtStatus> {
++    fn commit_cursor_shape(&self, scanout: u32, chan: &GpuChannel, cursor: &mut Cursor) -> Result<(), NtStatus> {
++        let (w, h) = self.current_dimensions();
++        let rot = self.rotation.load(Ordering::Acquire);
++        let (pos, hot, (clip_x, clip_y)) = cursor.compute_placement(rot, w, h);
++        cursor.position = pos;
++        cursor.hotspot = hot;
++        cursor.rebuild_pixels(rot, clip_x, clip_y);
++        cursor.transfer_pixels(chan)?;
++        if !cursor.hidden {
++            cursor.update(chan, scanout)?;
++        }
++        Ok(())
++    }
++
++    pub fn update_cursor_bgra(&self, scanout: u32, chan: &GpuChannel, width: u32, height: u32, x_hot: u32, y_hot: u32, pixels: &[u8], stride: usize) -> Result<(), NtStatus> {
+         let mut cursor = self.cursor.lock();
+ 
+         if let Some(cursor) = cursor.as_mut() {
+-            cursor.set_hotspot(x_hot, y_hot);
++            cursor.set_raw_hotspot(x_hot, y_hot);
+         } else {
+             *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
+         }
+         let cursor = cursor.as_mut().unwrap();
+-        cursor.write_bgra(pixels, stride);
+-        cursor.transfer_pixels(chan)?;
+-        if !cursor.hidden {
+-            cursor.update(chan, scanout)?;
+-        }
+-        Ok(())
++        cursor.write_bgra(width, height, pixels, stride);
++        self.commit_cursor_shape(scanout, chan, cursor)
+     }
+ 
+-    pub fn update_cursor_mono(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, mask: &[u8], stride: usize) -> Result<(), NtStatus> {
++    pub fn update_cursor_mono(&self, scanout: u32, chan: &GpuChannel, width: u32, height: u32, x_hot: u32, y_hot: u32, mask: &[u8], stride: usize) -> Result<(), NtStatus> {
+         let mut cursor = self.cursor.lock();
+ 
+         if let Some(cursor) = cursor.as_mut() {
+-            cursor.set_hotspot(x_hot, y_hot);
++            cursor.set_raw_hotspot(x_hot, y_hot);
+         } else {
+             *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
+         }
+         let cursor = cursor.as_mut().unwrap();
+-        cursor.write_mono(mask, stride);
+-        cursor.transfer_pixels(chan)?;
+-        if !cursor.hidden {
+-            cursor.update(chan, scanout)?;
+-        }
+-        Ok(())
++        cursor.write_mono(width, height, mask, stride);
++        self.commit_cursor_shape(scanout, chan, cursor)
+     }
+ 
+-    pub fn update_cursor_masked_color(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, masked_color: &[u8], stride: usize) -> Result<(), NtStatus> {
++    pub fn update_cursor_masked_color(&self, scanout: u32, chan: &GpuChannel, width: u32, height: u32, x_hot: u32, y_hot: u32, masked_color: &[u8], stride: usize) -> Result<(), NtStatus> {
+         let mut cursor = self.cursor.lock();
+ 
+         if let Some(cursor) = cursor.as_mut() {
+-            cursor.set_hotspot(x_hot, y_hot);
++            cursor.set_raw_hotspot(x_hot, y_hot);
+         } else {
+             *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
+         }
+         let cursor = cursor.as_mut().unwrap();
+-        cursor.write_masked_color(masked_color, stride);
+-        cursor.transfer_pixels(chan)?;
+-        if !cursor.hidden {
+-            cursor.update(chan, scanout)?;
+-        }
+-        Ok(())
++        cursor.write_masked_color(width, height, masked_color, stride);
++        self.commit_cursor_shape(scanout, chan, cursor)
+     }
+ }
+ 
